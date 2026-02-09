@@ -2,6 +2,7 @@ pub mod current_run;
 pub mod event;
 pub mod extracts;
 pub mod pipeline_tags;
+pub mod process_identity;
 
 use std::sync::Arc;
 use tokio::sync::RwLock;

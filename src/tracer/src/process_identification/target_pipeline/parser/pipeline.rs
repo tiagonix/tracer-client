@@ -31,12 +31,12 @@ pub struct Subworkflow {
     pub optional_steps: Option<Vec<Step>>,
 }
 
-#[derive(Debug, Clone, Hash, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Task {
     pub id: String,
     pub description: Option<String>,
-    pub rules: Option<Vec<String>>,
-    pub optional_rules: Option<Vec<String>>,
+    pub rules: Option<Vec<RuleRequirement>>,
+    pub optional_rules: Option<Vec<RuleRequirement>>,
     pub specialized_rules: Option<Vec<SpecializedRule>>,
     pub optional_specialized_rules: Option<Vec<SpecializedRule>>,
 }
@@ -50,10 +50,19 @@ impl Task {
     }
 }
 
-#[derive(Debug, Clone, Hash, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
+pub struct RuleRequirement {
+    pub name: String,
+    pub weight: f64,
+    pub count: usize,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct SpecializedRule {
     pub name: String,
     pub condition: Condition,
+    pub weight: f64,
+    pub count: usize,
 }
 
 #[derive(Debug, Clone, Hash, PartialEq, Eq)]
@@ -66,7 +75,7 @@ pub enum Step {
     Or(Vec<Step>),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct Dependencies {
     pub subworkflows: HashMap<String, Subworkflow>,
     pub tasks: HashMap<String, Task>,
