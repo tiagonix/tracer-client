@@ -74,9 +74,13 @@ impl TryFrom<&Yaml> for Condition {
                             process_name_contains: val.to_string()?,
                         }))
                     }
-                    "min_args" => Ok(Condition::Simple(SimpleCondition::MinArgs {
-                        min_args: val.to_usize()?,
-                    })),
+                    "min_args" => {
+                        let min_args = val.to_usize()?;
+                        if min_args < 1 {
+                            bail!("min_args must be >= 1, got {}", min_args);
+                        }
+                        Ok(Condition::Simple(SimpleCondition::MinArgs { min_args }))
+                    }
                     "args_not_contain" => Ok(Condition::Simple(SimpleCondition::ArgsNotContain {
                         args_not_contain: val.to_string()?,
                     })),

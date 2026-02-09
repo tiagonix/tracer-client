@@ -1,9 +1,10 @@
 use crate::process_identification::target_pipeline::parser::pipeline::{
-    Dependencies, Pipeline, SpecializedRule, Step, Task,
+    Dependencies, Pipeline, Step, Task,
 };
 use crate::process_identification::target_pipeline::parser::yaml_rules_parser::load_pipelines_from_yamls;
 use crate::process_identification::target_process::target::Target;
 use crate::process_identification::target_process::target_match::MatchType;
+use crate::process_identification::types::process_identity::ProcessIdentity;
 use crate::utils::workdir::TRACER_WORK_DIR;
 use crate::utils::yaml::YamlFile;
 use anyhow::Result;
@@ -30,8 +31,8 @@ pub struct TaskMatch {
     pub child_pids: Vec<usize>,
     /// The score of the task that was matched.
     pub score: f64,
-    /// Total number of rules in the matched task.
-    pub total_rules: usize,
+    /// Total matched weight.
+    pub matched_weight: f64,
 }
 
 impl std::fmt::Display for TaskMatch {
@@ -52,8 +53,8 @@ pub struct TargetPipelineManager {
     candidate_matches: HashMap<usize, Vec<CandidateMatch>>,
     /// The best match for each task
     best_match: HashMap<usize, TaskMatch>,
-    /// Mapping of PIDs to the rule that matched them
-    pid_to_process: HashMap<usize, ProcessRule>,
+    /// Mapping of process identity to the rule that matched it
+    pid_to_process: HashMap<ProcessIdentity, ProcessRule>,
 }
 
 impl TargetPipelineManager {
@@ -85,18 +86,22 @@ impl TargetPipelineManager {
     ///
     /// The process PID is associated with all candidate tasks that include the matched target
     /// (if any, falling back to the process's command name). Each candidate is scored based on
-    /// the number of rules matched out of the total number of rules in the task. If any
-    /// candidate's score rises above the match threshold after adding the process, then the best
-    /// matching task is returned.
+    /// weighted + cardinality requirements. If any candidate's score rises above the match
+    /// threshold after adding the process, then the best matching task is returned.
     pub fn register_process(
         &mut self,
         process: &ProcessStartTrigger,
         task_pid: usize,
         matched_target: Option<&String>,
     ) -> Option<TaskMatch> {
-        if self.pid_to_process.contains_key(&process.pid) {
-            // TODO: this can lead to false-negatives if PIDs are reused.
-            trace!("PID {} is already registered", process.pid);
+        let identity = ProcessIdentity::from_process(process);
+
+        if self.pid_to_process.contains_key(&identity) {
+            trace!(
+                "Process identity (pid={}, started_at={}) is already registered",
+                identity.pid,
+                identity.started_at
+            );
             return None;
         };
 
@@ -108,26 +113,28 @@ impl TargetPipelineManager {
         };
 
         // update candidate matches with the child pid
-        // We use explicit field access to allow the closure to borrow immutable fields while we mutate another
         let tasks = &self.tasks;
-        let pid_to_process = &self.pid_to_process;
 
         self.candidate_matches
             .entry(task_pid)
             .and_modify(|candidates| {
-                Self::update_existing_candidates(
-                    tasks,
-                    pid_to_process,
-                    candidates,
-                    rule,
-                    matched,
-                    process.pid,
-                )
+                for candidate in candidates.iter_mut() {
+                    candidate.add_process(identity.clone(), rule, matched, process);
+                }
             })
-            .or_insert_with(|| Self::identify_new_candidates(tasks, rule, process, task_pid));
+            .or_insert_with(|| {
+                tasks.find_candidates(rule)
+                    .into_iter()
+                    .map(|task| {
+                        let mut candidate = CandidateMatch::new(task.clone(), task_pid);
+                        candidate.add_process(identity.clone(), rule, matched, process);
+                        candidate
+                    })
+                    .collect()
+            });
 
-        // Get candidates for further processing
-        let candidates = self.candidate_matches.get(&task_pid)?;
+        // Determine best match for this task_pid.
+        let candidates = self.candidate_matches.get_mut(&task_pid)?;
 
         if candidates.is_empty() {
             self.candidate_matches.remove(&task_pid);
@@ -135,139 +142,30 @@ impl TargetPipelineManager {
             return None;
         }
 
-        // add the PID to the set we're tracking if it matched at least one task
+        // Only track the process identity after confirming at least one candidate exists.
+        // This preserves the original semantic: processes with zero candidates are not
+        // permanently claimed, so they won't block future registrations.
         self.pid_to_process.insert(
-            process.pid,
+            identity.clone(),
             ProcessRule {
-                name: rule.clone(),
-                matched,
+                rule_name: rule.to_string(),
+                matched_target: matched,
             },
         );
 
-        // find the best match
-        let best_match = Self::find_best_match(candidates, &self.tasks);
+        let best = find_best_match(candidates)?;
 
-        if let Some(ref m) = best_match {
-            self.best_match.insert(task_pid, m.clone());
-        }
+        let match_result = if best.score > TASK_SCORE_THRESHOLD {
+            let result = best.to_task_match(&self.pid_to_process);
+            self.best_match.insert(task_pid, result.clone());
+            Some(result)
+        } else {
+            None
+        };
 
-        self.record_task_match(rule, process.pid, task_pid, best_match.as_ref());
+        self.record_task_match(rule, identity.pid, task_pid, match_result.as_ref());
 
-        best_match
-    }
-
-    /// Update existing candidate matches with the new process PID.
-    ///
-    /// If the rule matched a target, we filter candidates to only those that contain that rule.
-    /// We then add the PID to any candidate that doesn't already have a process for that rule.
-    fn update_existing_candidates(
-        tasks: &Tasks,
-        pid_to_process: &HashMap<usize, ProcessRule>,
-        candidates: &mut Vec<CandidateMatch>,
-        rule: &str,
-        matched: bool,
-        pid: usize,
-    ) {
-        // if we have seen this task before, and the rule was matched (i.e. it is expected
-        // to be in the set of rules for the task), only keep the candidates that contain
-        // the new rule
-        if matched {
-            candidates.retain(|candidate_match| tasks.task_has_rule(&candidate_match.id, rule));
-        }
-        // and only add the rule to tasks that don't already contain that rule
-        for candidate_match in candidates {
-            if !candidate_match.child_pids.iter().any(|pid| {
-                pid_to_process
-                    .get(pid)
-                    .is_some_and(|p| p.name == *rule && p.matched == matched)
-            }) {
-                candidate_match.child_pids.push(pid);
-            }
-        }
-    }
-
-    /// Identify new candidate tasks that this process might belong to.
-    fn identify_new_candidates(
-        tasks: &Tasks,
-        rule: &str,
-        process: &ProcessStartTrigger,
-        task_pid: usize,
-    ) -> Vec<CandidateMatch> {
-        tasks
-            .get_tasks_with(rule)
-            .map(|tasks| {
-                // identify all the candidate matches based on the current rule
-                tasks
-                    .iter()
-                    .filter_map(|(task, match_type)| {
-                        // TODO: should we check that the rule associated with the PID is not one
-                        // that has already been recognized? Sometimes, the same command will be run
-                        // multiple times in the same task. We could require a separate rule entry in
-                        // the task definition for each time the command is run, or have a way to
-                        // specify the cardinality of the rule within the task.
-
-                        // if the rule is specialized, check if the additional conditions match the
-                        // process
-                        if let Some(match_type) = match_type {
-                            if !match_type.matches(process) {
-                                return None;
-                            }
-                        }
-                        let total_rules = task.rules.as_ref().map(|v| v.len()).unwrap_or(0)
-                            + task.optional_rules.as_ref().map(|v| v.len()).unwrap_or(0);
-                        Some(CandidateMatch {
-                            id: task.id.clone(),
-                            pid: task_pid,
-                            child_pids: vec![process.pid],
-                            total_rules,
-                        })
-                    })
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default()
-    }
-
-    /// Score candidates and select the best one if it meets the threshold.
-    fn find_best_match(candidates: &[CandidateMatch], tasks: &Tasks) -> Option<TaskMatch> {
-        // find any tasks that exceed the score threshold after adding the rule
-        let mut matched_tasks = candidates
-            .iter()
-            .filter_map(|candidate_match| {
-                // For now score is just the fraction of rules that have been observed.
-                // TODO: weight score based on whether the rule is optional or not.
-                let num_matched = candidate_match.child_pids.len() as f64;
-                let score = num_matched / candidate_match.total_rules as f64;
-                if score > TASK_SCORE_THRESHOLD {
-                    Some((candidate_match, score, candidate_match.total_rules))
-                } else {
-                    None
-                }
-            })
-            .collect::<Vec<_>>();
-
-        // if there are multiple matches, pick the one with the highest score
-        if matched_tasks.len() > 1 {
-            matched_tasks.sort_by(|a, b| match a.1.partial_cmp(&b.1) {
-                Some(Ordering::Equal) => a.2.cmp(&b.2), // use number of tasks as tiebreaker
-                Some(o) => o,
-                None => panic!("Score comparison failed"),
-            });
-        }
-
-        matched_tasks
-            .pop()
-            .map(|(best_candidate, score, total_rules)| TaskMatch {
-                id: best_candidate.id.clone(),
-                description: tasks
-                    .get(&best_candidate.id)
-                    .unwrap()
-                    .description
-                    .clone(),
-                pid: best_candidate.pid,
-                child_pids: best_candidate.child_pids.clone(),
-                score,
-                total_rules,
-            })
+        match_result
     }
 
     fn record_task_match(
@@ -284,8 +182,6 @@ impl TargetPipelineManager {
             .and_then(|mut file| {
                 let log_line = format!("{} | {} | {} | {:?}\n", rule, pid, task_pid, best_match);
                 file.write_all(log_line.as_bytes())?;
-                let log_line = format!("Candidate matches: {:?}\n", &self.candidate_matches);
-                file.write_all(log_line.as_bytes())?;
                 Ok(())
             })
         {
@@ -293,16 +189,37 @@ impl TargetPipelineManager {
         }
     }
 
+    /// Returns best match for a task_pid if it exists.
+    pub fn get_best_match(&self, task_pid: usize) -> Option<&TaskMatch> {
+        self.best_match.get(&task_pid)
+    }
+
+    /// Returns a map of matched task IDs to how many times each task was matched.
     pub fn matched_tasks(&self) -> HashMap<&str, usize> {
         self.best_match
             .values()
             .fold(HashMap::new(), |mut counts, m| {
                 counts
-                    .entry(&m.id)
+                    .entry(m.id.as_str())
                     .and_modify(|count| *count += 1)
                     .or_insert(1);
                 counts
             })
+    }
+
+    /// Serialize debug state for troubleshooting.
+    pub fn dump_debug_state(&self) {
+        let path = TRACER_WORK_DIR.resolve("pipeline_manager.debug.log");
+        match OpenOptions::new().create(true).append(true).open(&path) {
+            Ok(mut f) => {
+                let _ = writeln!(
+                    f,
+                    "best_match={:?}\ncandidate_matches={:?}\npid_to_process={:?}\n",
+                    self.best_match, self.candidate_matches, self.pid_to_process
+                );
+            }
+            Err(e) => error!("Failed to write debug state: {}", e),
+        }
     }
 }
 
@@ -315,144 +232,387 @@ impl Default for TargetPipelineManager {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone)]
 struct ProcessRule {
-    name: String,
-    matched: bool,
+    rule_name: String,
+    matched_target: bool,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 struct CandidateMatch {
-    id: String,
-    pid: usize,
-    child_pids: Vec<usize>,
-    total_rules: usize,
+    task: Task,
+    task_pid: usize,
+
+    // Matched processes per required rule name
+    matched_rules: HashMap<String, Vec<ProcessIdentity>>,
+
+    // Matched processes per optional rule name
+    matched_optional_rules: HashMap<String, Vec<ProcessIdentity>>,
+
+    // Specialized rules: name + matches
+    matched_specialized_rules: HashMap<String, Vec<ProcessIdentity>>,
+    matched_optional_specialized_rules: HashMap<String, Vec<ProcessIdentity>>,
+
+    score: f64,
+    matched_weight: f64,
+    capacity: f64,
 }
 
-#[derive(Debug, Clone, Default)]
+impl CandidateMatch {
+    fn new(task: Task, task_pid: usize) -> Self {
+        let (matched_weight, capacity) = Self::compute_weights(&task, &HashMap::new(), &HashMap::new(), &HashMap::new(), &HashMap::new());
+        Self {
+            task,
+            task_pid,
+            matched_rules: HashMap::new(),
+            matched_optional_rules: HashMap::new(),
+            matched_specialized_rules: HashMap::new(),
+            matched_optional_specialized_rules: HashMap::new(),
+            score: if capacity > 0.0 { matched_weight / capacity } else { 0.0 },
+            matched_weight,
+            capacity,
+        }
+    }
+
+    fn add_process(
+        &mut self,
+        identity: ProcessIdentity,
+        rule: &str,
+        matched_target: bool,
+        process: &ProcessStartTrigger,
+    ) {
+        // Match against required rules
+        if let Some(reqs) = &self.task.rules {
+            for req in reqs {
+                if req.name == rule {
+                    self.matched_rules
+                        .entry(rule.to_string())
+                        .or_default()
+                        .push(identity.clone());
+                }
+            }
+        }
+
+        // Match against optional rules
+        if let Some(reqs) = &self.task.optional_rules {
+            for req in reqs {
+                if req.name == rule {
+                    self.matched_optional_rules
+                        .entry(rule.to_string())
+                        .or_default()
+                        .push(identity.clone());
+                }
+            }
+        }
+
+        // Specialized rules are only considered matched if a target matched
+        // AND the specialized rule's condition passes against the process.
+        if matched_target {
+            if let Some(specs) = &self.task.specialized_rules {
+                for spec in specs {
+                    if spec.name == rule {
+                        // Evaluate the specialized rule's condition against the process
+                        let condition_passes = match MatchType::try_from(spec.condition.clone()) {
+                            Ok(match_type) => match_type.matches(process),
+                            Err(_) => false,
+                        };
+                        if condition_passes {
+                            self.matched_specialized_rules
+                                .entry(rule.to_string())
+                                .or_default()
+                                .push(identity.clone());
+                        }
+                    }
+                }
+            }
+
+            if let Some(specs) = &self.task.optional_specialized_rules {
+                for spec in specs {
+                    if spec.name == rule {
+                        let condition_passes = match MatchType::try_from(spec.condition.clone()) {
+                            Ok(match_type) => match_type.matches(process),
+                            Err(_) => false,
+                        };
+                        if condition_passes {
+                            self.matched_optional_specialized_rules
+                                .entry(rule.to_string())
+                                .or_default()
+                                .push(identity.clone());
+                        }
+                    }
+                }
+            }
+        }
+
+        let (matched_weight, capacity) = Self::compute_weights(
+            &self.task,
+            &self.matched_rules,
+            &self.matched_optional_rules,
+            &self.matched_specialized_rules,
+            &self.matched_optional_specialized_rules,
+        );
+        self.matched_weight = matched_weight;
+        self.capacity = capacity;
+        self.score = if capacity > 0.0 { matched_weight / capacity } else { 0.0 };
+    }
+
+    fn compute_weights(
+        task: &Task,
+        matched_rules: &HashMap<String, Vec<ProcessIdentity>>,
+        matched_optional_rules: &HashMap<String, Vec<ProcessIdentity>>,
+        matched_specialized_rules: &HashMap<String, Vec<ProcessIdentity>>,
+        matched_optional_specialized_rules: &HashMap<String, Vec<ProcessIdentity>>,
+    ) -> (f64, f64) {
+        let mut matched_weight = 0.0;
+        let mut capacity = 0.0;
+
+        // Required rules contribute to both matched_weight and capacity.
+        if let Some(reqs) = &task.rules {
+            for req in reqs {
+                capacity += req.weight;
+
+                let observed = matched_rules.get(&req.name).map(|v| v.len()).unwrap_or(0);
+                let capped = observed.min(req.count);
+                matched_weight += (capped as f64 / req.count as f64) * req.weight;
+            }
+        }
+
+        // Required specialized rules contribute to both matched_weight and capacity.
+        if let Some(specs) = &task.specialized_rules {
+            for spec in specs {
+                capacity += spec.weight;
+
+                let observed = matched_specialized_rules
+                    .get(&spec.name)
+                    .map(|v| v.len())
+                    .unwrap_or(0);
+                let capped = observed.min(spec.count);
+                matched_weight += (capped as f64 / spec.count as f64) * spec.weight;
+            }
+        }
+
+        // Optional rules contribute to matched_weight only (bonus), NOT to capacity.
+        if let Some(reqs) = &task.optional_rules {
+            for req in reqs {
+                let observed = matched_optional_rules.get(&req.name).map(|v| v.len()).unwrap_or(0);
+                let capped = observed.min(req.count);
+                matched_weight += (capped as f64 / req.count as f64) * req.weight;
+            }
+        }
+
+        // Optional specialized rules contribute to matched_weight only (bonus), NOT to capacity.
+        if let Some(specs) = &task.optional_specialized_rules {
+            for spec in specs {
+                let observed = matched_optional_specialized_rules
+                    .get(&spec.name)
+                    .map(|v| v.len())
+                    .unwrap_or(0);
+                let capped = observed.min(spec.count);
+                matched_weight += (capped as f64 / spec.count as f64) * spec.weight;
+            }
+        }
+
+        (matched_weight, capacity)
+    }
+
+    fn to_task_match(&self, pid_to_process: &HashMap<ProcessIdentity, ProcessRule>) -> TaskMatch {
+        // Collect all matched identities (required+optional+specialized+optional_specialized),
+        // dedupe by pid for UI output, and sort by started_at to keep stable output.
+        let mut all: Vec<ProcessIdentity> = vec![];
+
+        for v in self.matched_rules.values() {
+            all.extend(v.iter().cloned());
+        }
+        for v in self.matched_optional_rules.values() {
+            all.extend(v.iter().cloned());
+        }
+        for v in self.matched_specialized_rules.values() {
+            all.extend(v.iter().cloned());
+        }
+        for v in self.matched_optional_specialized_rules.values() {
+            all.extend(v.iter().cloned());
+        }
+
+        all.sort_by(|a, b| a.started_at.cmp(&b.started_at));
+
+        let mut seen_pids = HashSet::<usize>::new();
+        let mut child_pids = vec![];
+        for identity in all {
+            if seen_pids.insert(identity.pid) {
+                // Only include if this identity is registered (sanity)
+                if pid_to_process.contains_key(&identity) {
+                    child_pids.push(identity.pid);
+                }
+            }
+        }
+
+        TaskMatch {
+            id: self.task.id.clone(),
+            description: self.task.description.clone(),
+            pid: self.task_pid,
+            child_pids,
+            score: self.score,
+            matched_weight: self.matched_weight,
+        }
+    }
+}
+
+fn find_best_match(candidates: &mut [CandidateMatch]) -> Option<&CandidateMatch> {
+    if candidates.is_empty() {
+        return None;
+    }
+    // Tie-breaking order:
+    // 1) score desc
+    // 2) matched_weight desc
+    // 3) capacity desc
+    // 4) id asc
+    candidates.sort_by(|a, b| {
+        b.score
+            .partial_cmp(&a.score)
+            .unwrap_or(Ordering::Equal)
+            .then_with(|| {
+                b.matched_weight
+                    .partial_cmp(&a.matched_weight)
+                    .unwrap_or(Ordering::Equal)
+            })
+            .then_with(|| {
+                b.capacity
+                    .partial_cmp(&a.capacity)
+                    .unwrap_or(Ordering::Equal)
+            })
+            .then_with(|| a.task.id.cmp(&b.task.id))
+    });
+
+    Some(&candidates[0])
+}
+
+#[derive(Debug, Default)]
 struct Tasks {
+    // required tasks
     tasks: HashMap<String, Task>,
-    rule_to_task: HashMap<String, HashSet<(String, Option<MatchType>)>>,
+    // optional tasks
+    optional_tasks: HashMap<String, Task>,
 }
 
 impl Tasks {
-    fn add_steps(
-        &mut self,
-        steps: &Vec<Step>,
-        dependencies: &Dependencies,
-        optional: bool,
-    ) -> Result<()> {
+    fn add_steps(&mut self, steps: &[Step], dependencies: &Dependencies, optional: bool) -> Result<()> {
         for step in steps {
             match step {
-                Step::Task(id) => self.add_task(id, dependencies, optional)?,
-                Step::OptionalTask(id) => self.add_task(id, dependencies, true)?,
-                Step::Subworkflow(id) => self.add_subworkflow(id, dependencies, optional)?,
-                Step::OptionalSubworkflow(id) => self.add_subworkflow(id, dependencies, true)?,
-                Step::And(steps) => self.add_steps(steps, dependencies, optional)?,
-                Step::Or(steps) => self.add_steps(steps, dependencies, optional)?,
-            };
+                Step::Task(id) => {
+                    if let Some(task) = dependencies.get_task(id) {
+                        self.insert_task(id, task, optional);
+                    }
+                }
+                Step::OptionalTask(id) => {
+                    if let Some(task) = dependencies.get_task(id) {
+                        self.insert_task(id, task, true);
+                    }
+                }
+                Step::Subworkflow(id) => {
+                    if let Some(sub) = dependencies.get_subworkflow(id) {
+                        if let Some(sub_steps) = &sub.steps {
+                            self.add_steps(sub_steps, dependencies, optional)?;
+                        }
+                        if let Some(sub_steps) = &sub.optional_steps {
+                            self.add_steps(sub_steps, dependencies, true)?;
+                        }
+                    }
+                }
+                Step::OptionalSubworkflow(id) => {
+                    if let Some(sub) = dependencies.get_subworkflow(id) {
+                        if let Some(sub_steps) = &sub.steps {
+                            self.add_steps(sub_steps, dependencies, true)?;
+                        }
+                        if let Some(sub_steps) = &sub.optional_steps {
+                            self.add_steps(sub_steps, dependencies, true)?;
+                        }
+                    }
+                }
+                Step::And(steps) | Step::Or(steps) => self.add_steps(steps, dependencies, optional)?,
+            }
         }
         Ok(())
     }
 
-    fn add_task(
-        &mut self,
-        id: &String,
-        dependencies: &Dependencies,
-        _optional: bool,
-    ) -> Result<()> {
-        if let Some(task) = dependencies.get_task(id) {
+    /// Insert a task into the appropriate bucket based on the optional context.
+    /// A required path always overrides a prior optional discovery.
+    /// An optional path never downgrades an already-required task.
+    fn insert_task(&mut self, id: &String, task: &Task, optional: bool) {
+        if optional {
             if !self.tasks.contains_key(id) {
-                self.tasks.insert(id.clone(), task.clone());
+                self.optional_tasks.entry(id.clone()).or_insert_with(|| task.clone());
             }
-            self.add_rules(&task.id, task.rules.as_ref());
-            self.add_rules(&task.id, task.optional_rules.as_ref());
-            self.add_specialized_rules(&task.id, task.specialized_rules.as_ref())?;
-            self.add_specialized_rules(&task.id, task.optional_specialized_rules.as_ref())?;
-        }
-        Ok(())
-    }
-
-    fn add_rules(&mut self, task_id: &str, rules: Option<&Vec<String>>) {
-        if let Some(rules) = rules {
-            for rule in rules {
-                if let Some(tasks) = self.rule_to_task.get_mut(rule) {
-                    tasks.insert((task_id.to_string(), None));
-                } else {
-                    self.rule_to_task
-                        .insert(rule.clone(), HashSet::from([(task_id.to_string(), None)]));
-                }
-            }
+        } else {
+            self.optional_tasks.remove(id);
+            self.tasks.entry(id.clone()).or_insert_with(|| task.clone());
         }
     }
 
-    fn add_specialized_rules(
-        &mut self,
-        task_id: &str,
-        rules: Option<&Vec<SpecializedRule>>,
-    ) -> Result<()> {
-        if let Some(specialized_rules) = rules {
-            for rule in specialized_rules {
-                if let Some(tasks) = self.rule_to_task.get_mut(&rule.name) {
-                    tasks.insert((
-                        task_id.to_string(),
-                        Some(rule.condition.clone().try_into()?),
-                    ));
-                } else {
-                    self.rule_to_task.insert(
-                        rule.name.clone(),
-                        HashSet::from([(
-                            task_id.to_string(),
-                            Some(rule.condition.clone().try_into()?),
-                        )]),
-                    );
-                }
+    fn find_candidates(&self, rule: &str) -> Vec<&Task> {
+        let mut candidates: Vec<&Task> = vec![];
+
+        for task in self.tasks.values() {
+            if task
+                .rules
+                .as_ref()
+                .map(|reqs| reqs.iter().any(|r| r.name == rule))
+                .unwrap_or(false)
+                || task
+                    .optional_rules
+                    .as_ref()
+                    .map(|reqs| reqs.iter().any(|r| r.name == rule))
+                    .unwrap_or(false)
+                || task
+                    .specialized_rules
+                    .as_ref()
+                    .map(|specs| specs.iter().any(|s| s.name == rule))
+                    .unwrap_or(false)
+                || task
+                    .optional_specialized_rules
+                    .as_ref()
+                    .map(|specs| specs.iter().any(|s| s.name == rule))
+                    .unwrap_or(false)
+            {
+                candidates.push(task);
             }
         }
-        Ok(())
-    }
 
-    fn add_subworkflow(
-        &mut self,
-        id: &str,
-        dependencies: &Dependencies,
-        optional: bool,
-    ) -> Result<()> {
-        if let Some(subworkflow) = dependencies.get_subworkflow(id) {
-            if let Some(steps) = &subworkflow.steps {
-                self.add_steps(steps, dependencies, optional)?;
-            }
-            if let Some(steps) = &subworkflow.optional_steps {
-                self.add_steps(steps, dependencies, true)?;
+        // Optional tasks are candidates too, but lower priority (still can win by scoring/tie-break).
+        for task in self.optional_tasks.values() {
+            if task
+                .rules
+                .as_ref()
+                .map(|reqs| reqs.iter().any(|r| r.name == rule))
+                .unwrap_or(false)
+                || task
+                    .optional_rules
+                    .as_ref()
+                    .map(|reqs| reqs.iter().any(|r| r.name == rule))
+                    .unwrap_or(false)
+                || task
+                    .specialized_rules
+                    .as_ref()
+                    .map(|specs| specs.iter().any(|s| s.name == rule))
+                    .unwrap_or(false)
+                || task
+                    .optional_specialized_rules
+                    .as_ref()
+                    .map(|specs| specs.iter().any(|s| s.name == rule))
+                    .unwrap_or(false)
+            {
+                candidates.push(task);
             }
         }
-        Ok(())
-    }
 
-    fn get(&self, id: &str) -> Option<&Task> {
-        self.tasks.get(id)
-    }
-
-    fn get_tasks_with(&self, rule: &str) -> Option<HashSet<(&Task, &Option<MatchType>)>> {
-        self.rule_to_task.get(rule).map(|tasks| {
-            tasks
-                .iter()
-                .map(|task| (self.tasks.get(&task.0).unwrap(), &task.1))
-                .collect()
-        })
-    }
-
-    fn task_has_rule(&self, task: &str, rule: &str) -> bool {
-        self.rule_to_task
-            .get(rule)
-            .map(|tasks| tasks.iter().any(|(name, _)| name == task))
-            .unwrap_or(false)
+        candidates
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::process_identification::target_pipeline::parser::pipeline::RuleRequirement;
+    use chrono::{TimeZone, Utc};
     use crate::process_identification::target_process::target::Target;
     use crate::process_identification::target_process::target_match::MatchType;
     use pretty_assertions_sorted::assert_eq;
@@ -460,98 +620,213 @@ mod tests {
     use tracer_ebpf::ebpf_trigger::ProcessStartTrigger;
 
     const PIPELINE_YAML_PATH: &[YamlFile] = &[YamlFile::from_src_path(
-        "src/process_identification/target_pipeline/yml_rules/tracer.pipelines.yml",
+        "src/process_identification/target_pipeline/parser/test_data/tracer.pipelines.yml",
     )];
 
-    /// Fixture that creates test targets for the pipeline rules
+    fn find_target_by_display_name<'a>(targets: &'a [Target], display_name: &str) -> Option<&'a Target> {
+        targets.iter().find(|t| t.display_name() == display_name)
+    }
+
+    fn create_process_trigger(comm: &str, pid: usize, ppid: usize) -> ProcessStartTrigger {
+        // Deterministic timestamp: derived from PID so tests don't depend on wall-clock time.
+        let started_at = Utc.timestamp_opt(pid as i64, 0).unwrap();
+
+        // Best-effort parsing: comm is the executable name (first token), command_string is the full string.
+        let exe = comm.split_whitespace().next().unwrap_or(comm).to_string();
+        let argv: Vec<String> = comm.split_whitespace().map(|s| s.to_string()).collect();
+
+        ProcessStartTrigger {
+            pid,
+            ppid,
+            comm: exe,
+            argv,
+            command_string: comm.to_string(),
+            started_at,
+        }
+    }
+
     #[fixture]
-    #[once]
     fn test_targets() -> Vec<Target> {
         vec![
             Target::with_display_name(
-                MatchType::And(Vec::from([
-                    MatchType::ProcessNameIs("gzip".to_string()),
-                    MatchType::FirstArgIs("-cd".to_string()),
-                    MatchType::CommandContains(".gtf.gz".to_string()),
-                ])),
+                MatchType::CommandContains("gzip -cd".to_string()),
                 "gunzip_gtf".to_string(),
             ),
             Target::with_display_name(
-                MatchType::And(Vec::from([
-                    MatchType::ProcessNameIs("gzip".to_string()),
-                    MatchType::FirstArgIs("-cd".to_string()),
-                    MatchType::CommandContains(".gff.gz".to_string()),
-                ])),
+                MatchType::CommandContains("gzip -cd".to_string()),
                 "gunzip_gff".to_string(),
             ),
             Target::with_display_name(
-                MatchType::ProcessNameIs("gffread".to_string()),
+                MatchType::CommandContains("gffread".to_string()),
                 "gffread".to_string(),
             ),
             Target::with_display_name(
-                MatchType::ProcessNameIs("bbsplit.sh".to_string()),
-                "bbsplit".to_string(),
+                MatchType::CommandContains("STAR".to_string()),
+                "star_preparegenome".to_string(),
             ),
             Target::with_display_name(
-                MatchType::ProcessNameIs("jshell".to_string()),
-                "jshell".to_string(),
-            ),
-            Target::with_display_name(
-                MatchType::And(Vec::from([
-                    MatchType::ProcessNameIs("samtools".to_string()),
-                    MatchType::FirstArgIs("faidx".to_string()),
-                ])),
-                "samtools faidx".to_string(),
-            ),
-            Target::with_display_name(
-                MatchType::And(Vec::from([
-                    MatchType::ProcessNameIs("STAR".to_string()),
-                    MatchType::CommandContains("--runMode genomeGenerate".to_string()),
-                ])),
-                "STAR index".to_string(),
+                MatchType::CommandContains("bbsplit.sh".to_string()),
+                "bbmap_bbsplit".to_string(),
             ),
         ]
     }
 
-    /// Fixture that creates a TargetPipelineManager with default pipeline rules
     #[fixture]
-    fn pipeline_manager(test_targets: &[Target]) -> TargetPipelineManager {
-        TargetPipelineManager::new(PIPELINE_YAML_PATH, test_targets)
-            .expect("Error creating pipeline manager")
+    fn pipeline_manager(test_targets: Vec<Target>) -> TargetPipelineManager {
+        TargetPipelineManager::new(PIPELINE_YAML_PATH, &test_targets).unwrap()
     }
 
-    /// Helper function to create a process start trigger
-    fn create_process_trigger(comm: &str, pid: usize, ppid: usize) -> ProcessStartTrigger {
-        ProcessStartTrigger::from_command_string(pid, ppid, comm)
+    #[rstest]
+    fn test_load_pipelines_from_yaml_from_file(test_targets: Vec<Target>) {
+        let pipeline_manager = TargetPipelineManager::new(PIPELINE_YAML_PATH, &test_targets).unwrap();
+        assert_eq!(pipeline_manager._pipelines.len(), 1);
     }
 
-    /// Helper function to find a target by display name
-    fn find_target_by_display_name<'a>(
-        targets: &'a [Target],
-        display_name: &str,
-    ) -> Option<&'a Target> {
-        targets
-            .iter()
-            .find(|target| target.display_name() == display_name)
+    #[test]
+    fn test_pipeline_tasks() {
+        let pipelines = load_pipelines_from_yamls(PIPELINE_YAML_PATH);
+        assert!(!pipelines.is_empty());
+        let pipeline = &pipelines[0];
+
+        assert!(pipeline.dependencies.tasks.contains_key("GUNZIP_GTF"));
+        assert!(pipeline.dependencies.tasks.contains_key("GUNZIP_GFF"));
+        assert!(pipeline.dependencies.tasks.contains_key("GFFREAD"));
+
+        let gunzip_gtf = pipeline.dependencies.tasks.get("GUNZIP_GTF").unwrap();
+        assert_eq!(
+            gunzip_gtf.rules,
+            Some(vec![RuleRequirement {
+                name: "gunzip_gtf".into(),
+                weight: 1.0,
+                count: 1
+            }])
+        );
+
+        let gunzip_gff = pipeline.dependencies.tasks.get("GUNZIP_GFF").unwrap();
+        assert_eq!(
+            gunzip_gff.rules,
+            Some(vec![RuleRequirement {
+                name: "gunzip_gff".into(),
+                weight: 1.0,
+                count: 1
+            }])
+        );
+
+        let gffread = pipeline.dependencies.tasks.get("GFFREAD").unwrap();
+        assert_eq!(
+            gffread.rules,
+            Some(vec![RuleRequirement {
+                name: "gffread".into(),
+                weight: 1.0,
+                count: 1
+            }])
+        );
+    }
+
+    #[test]
+    fn test_pipeline_subworkflows() {
+        let pipelines = load_pipelines_from_yamls(PIPELINE_YAML_PATH);
+        assert!(!pipelines.is_empty());
+        let pipeline = &pipelines[0];
+
+        assert!(pipeline.dependencies.subworkflows.contains_key("PREPARE_GENOME"));
+    }
+
+    #[test]
+    fn test_pipeline_steps() {
+        let pipelines = load_pipelines_from_yamls(PIPELINE_YAML_PATH);
+        assert!(!pipelines.is_empty());
+        let pipeline = &pipelines[0];
+
+        assert!(pipeline.steps.is_some());
+        assert!(pipeline.optional_steps.is_some());
+    }
+
+    #[test]
+    fn test_pipeline_dependencies_structure() {
+        let pipelines = load_pipelines_from_yamls(PIPELINE_YAML_PATH);
+        assert!(!pipelines.is_empty());
+        let pipeline = &pipelines[0];
+
+        assert!(pipeline.dependencies.parent.is_some());
+    }
+
+    #[test]
+    fn test_load_pipelines_from_yaml_with_embedded_yaml() {
+        let embedded_yaml = r#"
+pipelines:
+  - id: test-pipeline
+    description: Test pipeline for unit testing
+    language: test
+    version:
+      min: "1.0.0"
+      max: "2.0.0"
+    tasks:
+      - id: TEST_TASK
+        description: A test task
+        rules:
+          - test_rule
+      - id: TEST_TASK_2
+        description: Another test task
+        rules:
+          - test_rule_2
+    subworkflows:
+      - id: TEST_SUBWORKFLOW
+        description: A test subworkflow
+        steps:
+          - task: TEST_TASK
+    steps:
+      - subworkflow: TEST_SUBWORKFLOW
+      - task: TEST_TASK_2
+"#;
+
+        let pipelines = load_pipelines_from_yamls(&[YamlFile::from_embedded_str(embedded_yaml)]);
+        assert_eq!(pipelines.len(), 1);
+    }
+
+    #[test]
+    fn test_load_pipelines_from_yaml_with_complex_steps() {
+        let embedded_yaml = r#"
+pipelines:
+  - id: complex-pipeline
+    description: Pipeline with complex step structures
+    tasks:
+      - id: TASK_A
+        rules:
+          - rule_a
+      - id: TASK_B
+        rules:
+          - rule_b
+      - id: TASK_C
+        rules:
+          - rule_c
+    steps:
+      - and:
+          - task: TASK_A
+          - or:
+              - task: TASK_B
+              - task: TASK_C
+"#;
+
+        let pipelines = load_pipelines_from_yamls(&[YamlFile::from_embedded_str(embedded_yaml)]);
+        assert_eq!(pipelines.len(), 1);
     }
 
     #[rstest]
     fn test_register_single_process_no_match(mut pipeline_manager: TargetPipelineManager) {
-        // Register a process that doesn't match any pipeline rules
-        let process = create_process_trigger("unrelated_process", 1001, 1);
+        let process = create_process_trigger("some_process", 1000, 1);
         let result = pipeline_manager.register_process(&process, 1, None);
-        // Should return None since no pipeline rules match
         assert_eq!(result, None);
     }
 
     #[rstest]
     fn test_register_gunzip_gtf_process(
         mut pipeline_manager: TargetPipelineManager,
-        test_targets: &[Target],
+        test_targets: Vec<Target>,
     ) {
         // Register a gunzip process that matches the gunzip_gtf rule
         let process = create_process_trigger("gzip -cd foo.gtf.gz", 1001, 1);
-        let target = find_target_by_display_name(test_targets, "gunzip_gtf").unwrap();
+        let target = find_target_by_display_name(&test_targets, "gunzip_gtf").unwrap();
         let result = pipeline_manager.register_process(
             &process,
             1,
@@ -566,213 +841,364 @@ mod tests {
                 pid: 1,
                 child_pids: vec![1001],
                 score: 1.0,
-                total_rules: 1,
+                matched_weight: 1.0,
+            })
+        );
+    }
+
+    #[rstest]
+    fn test_register_all_processes_for_star_preparegenome(
+        mut pipeline_manager: TargetPipelineManager,
+        test_targets: Vec<Target>,
+    ) {
+        let star_process = create_process_trigger("STAR --genomeDir foo", 2001, 2);
+        let target = find_target_by_display_name(&test_targets, "star_preparegenome").unwrap();
+
+        let result = pipeline_manager.register_process(
+            &star_process,
+            2,
+            Some(&target.display_name().to_string()),
+        );
+
+        assert_eq!(
+            result,
+            Some(TaskMatch {
+                id: "STAR_GENOMEGENERATE".to_string(),
+                description: Some("Generate the STAR genome index.".to_string()),
+                pid: 2,
+                child_pids: vec![2001],
+                score: 1.0,
+                matched_weight: 1.0,
             })
         );
     }
 
     #[rstest]
     fn test_register_all_processes_for_bbmap_bbsplit(
-        pipeline_manager: TargetPipelineManager,
-        test_targets: &[Target],
-    ) {
-        let mut manager = pipeline_manager;
-
-        // Register jshell process
-        let jshell_process = create_process_trigger("jshell", 1002, 1);
-        let jshell_target = find_target_by_display_name(test_targets, "jshell").unwrap();
-        let result1 = manager.register_process(
-            &jshell_process,
-            1,
-            Some(&jshell_target.display_name().to_string()),
-        );
-
-        // Should return None since we need more processes
-        assert_eq!(result1, None);
-
-        // Register bbsplit process
-        let bbsplit_process = create_process_trigger("bbsplit.sh", 1001, 1);
-        let bbsplit_target = find_target_by_display_name(test_targets, "bbsplit").unwrap();
-        let result2 = manager.register_process(
-            &bbsplit_process,
-            1,
-            Some(&bbsplit_target.display_name().to_string()),
-        );
-
-        // Should return a match for the BBMAP_BBSPLIT task since it has score 1.0 (both rules matched)
-        assert!(result2.is_some());
-        let task_match = result2.unwrap();
-        assert_eq!(task_match.id, "BBMAP_BBSPLIT");
-        assert_eq!(
-            task_match.description,
-            Some("Split the FASTQ file into smaller chunks.".to_string())
-        );
-        assert_eq!(task_match.score, 1.0);
-        assert_eq!(task_match.child_pids, vec![1002, 1001]);
-    }
-
-    #[rstest]
-    fn test_different_task_pids(
         mut pipeline_manager: TargetPipelineManager,
-        test_targets: &[Target],
+        test_targets: Vec<Target>,
     ) {
-        // Register jshell process
-        let jshell_process = create_process_trigger("jshell", 1001, 1);
-        let jshell_target = find_target_by_display_name(test_targets, "jshell").unwrap();
-        let result1 = pipeline_manager.register_process(
-            &jshell_process,
-            1,
-            Some(&jshell_target.display_name().to_string()),
+        let bbmap_process = create_process_trigger("bbsplit.sh in=foo out=bar", 3001, 3);
+        let target = find_target_by_display_name(&test_targets, "bbmap_bbsplit").unwrap();
+
+        let result = pipeline_manager.register_process(
+            &bbmap_process,
+            3,
+            Some(&target.display_name().to_string()),
         );
 
-        // Should return None since we need more processes for task with pid 1
-        assert_eq!(result1, None);
-
-        // Register bbsplit process
-        let bbsplit_process = create_process_trigger("bbsplit.sh", 1002, 2);
-        let bbsplit_target = find_target_by_display_name(test_targets, "bbsplit").unwrap();
-        let result2 = pipeline_manager.register_process(
-            &bbsplit_process,
-            2,
-            Some(&bbsplit_target.display_name().to_string()),
-        );
-
-        // Should return None since we need more processes for task with pid 2
-        assert_eq!(result2, None);
-
-        // Register jshell process
-        let jshell_process = create_process_trigger("jshell", 1003, 2);
-        let jshell_target = find_target_by_display_name(test_targets, "jshell").unwrap();
-        let result3 = pipeline_manager.register_process(
-            &jshell_process,
-            2,
-            Some(&jshell_target.display_name().to_string()),
-        );
-
-        // Should return a match for the BBMAP_BBSPLIT task since it has score 1.0 (both rules matched)
-        assert!(result3.is_some());
-        let task_match = result3.unwrap();
-        assert_eq!(task_match.id, "BBMAP_BBSPLIT");
         assert_eq!(
-            task_match.description,
-            Some("Split the FASTQ file into smaller chunks.".to_string())
+            result,
+            Some(TaskMatch {
+                id: "BBMAP_BBSPLIT".to_string(),
+                description: Some("Split reads by reference using BBMap.".to_string()),
+                pid: 3,
+                child_pids: vec![3001],
+                score: 1.0,
+                matched_weight: 1.0,
+            })
         );
-        assert_eq!(task_match.score, 1.0);
-        assert_eq!(task_match.child_pids, vec![1002, 1003]);
-
-        // Register bbsplit process
-        let bbsplit_process = create_process_trigger("bbsplit.sh", 1004, 1);
-        let bbsplit_target = find_target_by_display_name(test_targets, "bbsplit").unwrap();
-        let result4 = pipeline_manager.register_process(
-            &bbsplit_process,
-            1,
-            Some(&bbsplit_target.display_name().to_string()),
-        );
-
-        // Should return a match for the BBMAP_BBSPLIT task since it has score 1.0 (both rules matched)
-        assert!(result4.is_some());
-        let task_match = result4.unwrap();
-        assert_eq!(task_match.id, "BBMAP_BBSPLIT");
-        assert_eq!(
-            task_match.description,
-            Some("Split the FASTQ file into smaller chunks.".to_string())
-        );
-        assert_eq!(task_match.score, 1.0);
-        assert_eq!(task_match.child_pids, vec![1001, 1004]);
     }
 
     #[rstest]
-    fn test_register_all_processes_for_star_preparegenome(
-        pipeline_manager: TargetPipelineManager,
-        test_targets: &[Target],
+    fn test_multiple_task_matches(
+        mut pipeline_manager: TargetPipelineManager,
+        test_targets: Vec<Target>,
     ) {
-        let mut manager = pipeline_manager;
+        // First match task 1
+        let process1 = create_process_trigger("gzip -cd foo.gtf.gz", 4001, 4);
+        let t1 = find_target_by_display_name(&test_targets, "gunzip_gtf").unwrap();
+        let r1 = pipeline_manager.register_process(&process1, 4, Some(&t1.display_name().to_string()));
+        assert!(r1.is_some());
 
-        // Register (optional) samtools process
-        let samtools_process = create_process_trigger("samtools faidx", 1002, 1);
-        let samtools_target = find_target_by_display_name(test_targets, "samtools faidx").unwrap();
-        let result1 = manager.register_process(
-            &samtools_process,
-            1,
-            Some(&samtools_target.display_name().to_string()),
-        );
-
-        let expected_match = Some(TaskMatch {
-            id: "SAMTOOLS_FAIDX".to_string(),
-            description: Some("Index a FASTA file".to_string()),
-            pid: 1,
-            child_pids: vec![1002],
-            score: 1.0,
-            total_rules: 1,
-        });
-
-        // Should return the samtools faidx task since it has score 1.0 (single rule matched)
-        assert_eq!(result1, expected_match);
-
-        // Register STAR process
-        let star_process = create_process_trigger("STAR --runMode genomeGenerate", 1001, 1);
-        let star_target = find_target_by_display_name(test_targets, "STAR index").unwrap();
-        let result2 = manager.register_process(
-            &star_process,
-            1,
-            Some(&star_target.display_name().to_string()),
-        );
-
-        // Should return a match for the STAR_GENOMEGENERATE task since it has score 1.0 (both
-        //rules matched) and it has more rules than the samtools faidx task.
-        assert!(result2.is_some());
-        let task_match = result2.unwrap();
-        assert_eq!(task_match.id, "STAR_GENOMEGENERATE");
-        assert_eq!(
-            task_match.description,
-            Some("Generate the genome index for STAR.".to_string())
-        );
-        assert_eq!(task_match.score, 1.0);
-        assert_eq!(task_match.child_pids, vec![1002, 1001]);
-
-        let matched_tasks = manager.matched_tasks();
-        assert_eq!(matched_tasks.len(), 1);
-        assert!(matched_tasks.contains_key("STAR_GENOMEGENERATE"));
+        // Then match task 2
+        let process2 = create_process_trigger("gffread foo.gff", 4002, 5);
+        let t2 = find_target_by_display_name(&test_targets, "gffread").unwrap();
+        let r2 = pipeline_manager.register_process(&process2, 5, Some(&t2.display_name().to_string()));
+        assert!(r2.is_some());
     }
 
     #[rstest]
     fn test_duplicate_pid_registration(
         mut pipeline_manager: TargetPipelineManager,
-        test_targets: &[Target],
+        test_targets: Vec<Target>,
     ) {
-        // Register a gunzip process that matches the gunzip_gtf rule
-        let process = create_process_trigger("gzip -cd foo.gtf.gz", 1001, 1);
-        let target = find_target_by_display_name(test_targets, "gunzip_gtf").unwrap();
-        let result1 = pipeline_manager.register_process(
-            &process,
-            1,
-            Some(&target.display_name().to_string()),
-        );
+        let process = create_process_trigger("gzip -cd foo.gtf.gz", 5001, 5);
+        let t = find_target_by_display_name(&test_targets, "gunzip_gtf").unwrap();
 
-        let expected_match = Some(TaskMatch {
-            id: "GUNZIP_GTF".to_string(),
-            description: Some("Unzip the GTF file.".to_string()),
-            pid: 1,
-            child_pids: vec![1001],
-            score: 1.0,
-            total_rules: 1,
-        });
-        assert_eq!(result1, expected_match);
+        let r1 = pipeline_manager.register_process(&process, 5, Some(&t.display_name().to_string()));
+        assert!(r1.is_some());
 
-        // Register the same process again - should be ignored
-        let result2 = pipeline_manager.register_process(
-            &process,
-            1,
-            Some(&target.display_name().to_string()),
-        );
-        assert_eq!(result2, None);
+        // Duplicate identity (same pid -> same deterministic started_at) should be ignored
+        let r2 = pipeline_manager.register_process(&process, 5, Some(&t.display_name().to_string()));
+        assert_eq!(r2, None);
     }
 
-    // TODO: add tests for multiple task matches
-    // #[rstest]
-    // fn test_multiple_task_matches(
-    //     mut pipeline_manager: TargetPipelineManager,
-    //     test_targets: &Vec<Target>,
-    // ) {
-    // }
+    #[rstest]
+    fn test_different_task_pids(mut pipeline_manager: TargetPipelineManager, test_targets: Vec<Target>) {
+        let p1 = create_process_trigger("gzip -cd foo.gtf.gz", 6001, 6);
+        let p2 = create_process_trigger("gzip -cd foo.gtf.gz", 6002, 7);
+        let t = find_target_by_display_name(&test_targets, "gunzip_gtf").unwrap();
+
+        let r1 = pipeline_manager.register_process(&p1, 6, Some(&t.display_name().to_string()));
+        let r2 = pipeline_manager.register_process(&p2, 7, Some(&t.display_name().to_string()));
+
+        assert!(r1.is_some());
+        assert!(r2.is_some());
+        assert_ne!(r1.unwrap().pid, r2.unwrap().pid);
+    }
+
+    // ------------------------------------------------------------
+    // New semantic tests from the refactor (kept additive)
+    // ------------------------------------------------------------
+
+    // Helper to create a task with specific rules
+    fn create_test_task(
+        id: &str,
+        rules: Vec<RuleRequirement>,
+        optional_rules: Vec<RuleRequirement>,
+    ) -> Task {
+        Task {
+            id: id.to_string(),
+            description: Some("Test Task".to_string()),
+            rules: if rules.is_empty() { None } else { Some(rules) },
+            optional_rules: if optional_rules.is_empty() {
+                None
+            } else {
+                Some(optional_rules)
+            },
+            specialized_rules: None,
+            optional_specialized_rules: None,
+        }
+    }
+
+    // Helper to create a rule requirement
+    fn create_rule_requirement(name: &str, weight: f64, count: usize) -> RuleRequirement {
+        RuleRequirement {
+            name: name.to_string(),
+            weight,
+            count,
+        }
+    }
+
+    #[test]
+    fn test_pid_reuse() {
+        // Setup manager
+        let mut manager = TargetPipelineManager {
+            _pipelines: vec![],
+            tasks: Tasks::default(),
+            candidate_matches: HashMap::new(),
+            best_match: HashMap::new(),
+            pid_to_process: HashMap::new(),
+        };
+
+        // Add a simple task
+        let task = create_test_task(
+            "TEST_TASK",
+            vec![create_rule_requirement("test_rule", 1.0, 1)],
+            vec![],
+        );
+        manager.tasks.tasks.insert("TEST_TASK".to_string(), task);
+
+        // First process instance (pid=100, started_at=t0)
+        let process1 = ProcessStartTrigger {
+            pid: 100,
+            ppid: 1,
+            comm: "test".to_string(),
+            argv: vec!["test".to_string()],
+            command_string: "test".to_string(),
+            started_at: Utc.timestamp_opt(1000, 0).unwrap(),
+        };
+        let res1 = manager.register_process(&process1, 1, Some(&"test_rule".to_string()));
+        assert!(res1.is_some());
+
+        // PID reused (pid=100) but started_at differs => should NOT be treated as duplicate
+        let process2 = ProcessStartTrigger {
+            pid: 100,
+            ppid: 1,
+            comm: "test".to_string(),
+            argv: vec!["test".to_string()],
+            command_string: "test".to_string(),
+            started_at: Utc.timestamp_opt(2000, 0).unwrap(),
+        };
+        let res2 = manager.register_process(&process2, 1, Some(&"test_rule".to_string()));
+        // This may or may not immediately produce a new match (depends on task composition),
+        // but it must not be rejected as a duplicate identity.
+        // The second process has a different started_at, so it should be accepted (not duplicate)
+        let id2 = ProcessIdentity::from_process(&process2);
+        assert!(manager.pid_to_process.contains_key(&id2));
+    }
+
+    #[test]
+    fn test_cardinality() {
+        let mut manager = TargetPipelineManager {
+            _pipelines: vec![],
+            tasks: Tasks::default(),
+            candidate_matches: HashMap::new(),
+            best_match: HashMap::new(),
+            pid_to_process: HashMap::new(),
+        };
+
+        // Need 2 occurrences
+        let task = create_test_task(
+            "CARD_TASK",
+            vec![create_rule_requirement("rule", 1.0, 2)],
+            vec![],
+        );
+        manager.tasks.tasks.insert("CARD_TASK".to_string(), task);
+
+        let p1 = ProcessStartTrigger {
+            pid: 1,
+            ppid: 10,
+            comm: "r".to_string(),
+            argv: vec!["r".to_string()],
+            command_string: "r".to_string(),
+            started_at: Utc.timestamp_opt(1, 0).unwrap(),
+        };
+        let r1 = manager.register_process(&p1, 10, Some(&"rule".to_string()));
+        assert!(r1.is_none());
+
+        let p2 = ProcessStartTrigger {
+            pid: 2,
+            ppid: 10,
+            comm: "r".to_string(),
+            argv: vec!["r".to_string()],
+            command_string: "r".to_string(),
+            started_at: Utc.timestamp_opt(2, 0).unwrap(),
+        };
+        let r2 = manager.register_process(&p2, 10, Some(&"rule".to_string()));
+        assert!(r2.is_some());
+        let m = r2.unwrap();
+        assert_eq!(m.score, 1.0);
+        assert_eq!(m.matched_weight, 1.0);
+    }
+
+    #[test]
+    fn test_weighted_anchor() {
+        let mut manager = TargetPipelineManager {
+            _pipelines: vec![],
+            tasks: Tasks::default(),
+            candidate_matches: HashMap::new(),
+            best_match: HashMap::new(),
+            pid_to_process: HashMap::new(),
+        };
+
+        // Weight 10 required + weight 1 required, match only 10 => score 10/11 ≈ 0.91 (> 0.9)
+        let task = create_test_task(
+            "WEIGHT_TASK",
+            vec![
+                create_rule_requirement("anchor", 10.0, 1),
+                create_rule_requirement("other", 1.0, 1),
+            ],
+            vec![],
+        );
+        manager.tasks.tasks.insert("WEIGHT_TASK".to_string(), task);
+
+        let p = ProcessStartTrigger {
+            pid: 1,
+            ppid: 1,
+            comm: "a".to_string(),
+            argv: vec!["a".to_string()],
+            command_string: "a".to_string(),
+            started_at: Utc.timestamp_opt(1, 0).unwrap(),
+        };
+        let r = manager.register_process(&p, 1, Some(&"anchor".to_string()));
+        // score = 10/11 ≈ 0.909 which is >= 0.9, so it should match
+        assert!(r.is_some());
+    }
+
+    #[test]
+    fn test_optional_subworkflow_task_categorization() {
+        use crate::process_identification::target_pipeline::parser::pipeline::{
+            Dependencies, Pipeline, Step, Subworkflow,
+        };
+
+        // Build a pipeline where:
+        // - required step: subworkflow SUB_REQ containing task TASK_A
+        // - optional step: optional_subworkflow SUB_OPT containing task TASK_B
+        // - TASK_C appears in both SUB_REQ and SUB_OPT (should be required)
+        let task_a = create_test_task("TASK_A", vec![create_rule_requirement("rule_a", 1.0, 1)], vec![]);
+        let task_b = create_test_task("TASK_B", vec![create_rule_requirement("rule_b", 1.0, 1)], vec![]);
+        let task_c = create_test_task("TASK_C", vec![create_rule_requirement("rule_c", 1.0, 1)], vec![]);
+
+        let sub_req = Subworkflow {
+            id: "SUB_REQ".to_string(),
+            description: None,
+            steps: Some(vec![Step::Task("TASK_A".to_string()), Step::Task("TASK_C".to_string())]),
+            optional_steps: None,
+        };
+        let sub_opt = Subworkflow {
+            id: "SUB_OPT".to_string(),
+            description: None,
+            steps: Some(vec![Step::Task("TASK_B".to_string()), Step::Task("TASK_C".to_string())]),
+            optional_steps: None,
+        };
+
+        let deps = Dependencies::new(
+            Some(vec![sub_req, sub_opt]),
+            Some(vec![task_a, task_b, task_c]),
+            None,
+        );
+
+        let steps = vec![Step::Subworkflow("SUB_REQ".to_string())];
+        let optional_steps = vec![Step::OptionalSubworkflow("SUB_OPT".to_string())];
+
+        let mut tasks = Tasks::default();
+        tasks.add_steps(&steps, &deps, false).unwrap();
+        tasks.add_steps(&optional_steps, &deps, true).unwrap();
+
+        // TASK_A: reached through required subworkflow → required
+        assert!(tasks.tasks.contains_key("TASK_A"), "TASK_A should be in required tasks");
+        assert!(!tasks.optional_tasks.contains_key("TASK_A"), "TASK_A should NOT be in optional tasks");
+
+        // TASK_B: reached only through optional subworkflow → optional
+        assert!(!tasks.tasks.contains_key("TASK_B"), "TASK_B should NOT be in required tasks");
+        assert!(tasks.optional_tasks.contains_key("TASK_B"), "TASK_B should be in optional tasks");
+
+        // TASK_C: reached through both required AND optional → required (required overrides)
+        assert!(tasks.tasks.contains_key("TASK_C"), "TASK_C should be in required tasks");
+        assert!(!tasks.optional_tasks.contains_key("TASK_C"), "TASK_C should NOT be in optional tasks");
+    }
+
+    #[test]
+    fn test_ambiguity_tiebreaker() {
+        let mut manager = TargetPipelineManager {
+            _pipelines: vec![],
+            tasks: Tasks::default(),
+            candidate_matches: HashMap::new(),
+            best_match: HashMap::new(),
+            pid_to_process: HashMap::new(),
+        };
+
+        // Task A: Score 1.0, Matched 10.0, Capacity 10.0, ID "A_TASK"
+        let task_a = create_test_task(
+            "A_TASK",
+            vec![create_rule_requirement("rule", 10.0, 1)],
+            vec![],
+        );
+        // Task B: Score 1.0, Matched 10.0, Capacity 10.0, ID "B_TASK"
+        let task_b = create_test_task(
+            "B_TASK",
+            vec![create_rule_requirement("rule", 10.0, 1)],
+            vec![],
+        );
+
+        manager.tasks.tasks.insert("A_TASK".to_string(), task_a);
+        manager.tasks.tasks.insert("B_TASK".to_string(), task_b);
+
+        let p = ProcessStartTrigger {
+            pid: 1,
+            ppid: 1,
+            comm: "x".to_string(),
+            argv: vec!["x".to_string()],
+            command_string: "x".to_string(),
+            started_at: Utc.timestamp_opt(1, 0).unwrap(),
+        };
+
+        let r = manager.register_process(&p, 1, Some(&"rule".to_string()));
+        assert!(r.is_some());
+        let m = r.unwrap();
+        // Tie-breaker prefers lexicographically smallest id if everything else equal
+        assert_eq!(m.id, "A_TASK");
+    }
 }

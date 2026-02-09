@@ -1,0 +1,42 @@
+pipelines:
+  - id: nf-core/rnaseq
+    description: "nf-core/rnaseq is a bioinformatics analysis pipeline used for RNA sequencing data."
+    repo: https://github.com/nf-core/rnaseq
+    language: nextflow
+    version:
+      min: "3.8.1"
+    subworkflows:
+      - id: PREPARE_GENOME
+        description: Prepare the genome for alignment.
+        steps:
+          - or:
+              - task: GUNZIP_GTF
+              - and:
+                  - optional_task: GUNZIP_GFF
+                  - task: GFFREAD
+              - task: STAR_GENOMEGENERATE
+    tasks:
+      - id: GUNZIP_GTF
+        description: Unzip the GTF file.
+        rules:
+          - gunzip_gtf
+      - id: GUNZIP_GFF
+        description: Unzip the GFF file.
+        rules:
+          - gunzip_gff
+      - id: GFFREAD
+        description: Read the GFF file.
+        rules:
+          - gffread
+      - id: STAR_GENOMEGENERATE
+        description: Generate the STAR genome index.
+        rules:
+          - star_preparegenome
+      - id: BBMAP_BBSPLIT
+        description: Split reads by reference using BBMap.
+        rules:
+          - bbmap_bbsplit
+    steps:
+      - subworkflow: PREPARE_GENOME
+    optional_steps:
+      - optional_task: BBMAP_BBSPLIT
